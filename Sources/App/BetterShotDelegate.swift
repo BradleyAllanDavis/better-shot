@@ -4,6 +4,7 @@ import UserNotifications
 @MainActor
 final class BetterShotDelegate: NSObject, NSApplicationDelegate {
     private var permissionPollTimer: Timer?
+    private var shortcutHealthTimer: Timer?
 
     /// The notification delegate has to be in place before launch finishes,
     /// or the system handles clicks on export notifications itself and never
@@ -34,11 +35,42 @@ final class BetterShotDelegate: NSObject, NSApplicationDelegate {
             ShortcutService.requestAccessibilityPermission()
             startPermissionPolling()
         }
+
+        startShortcutHealthCheck()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(healShortcutsIfNeeded),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         permissionPollTimer?.invalidate()
+        shortcutHealthTimer?.invalidate()
+        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
         ShortcutService.shared.unregisterAll()
+    }
+
+    /// Belt-and-suspenders for a silent registration failure: the initial
+    /// `registerAll()` above only runs once, at launch or the moment
+    /// Accessibility is first granted, and its only failure signal is a
+    /// dismissible "Restart Required" alert on a menu-bar-only app with no
+    /// dock icon — easy to miss, and there's normally no second chance to
+    /// recover. If Accessibility is (still/again) granted but the event tap
+    /// isn't live, re-arm it quietly, no dialog. Also runs right after wake,
+    /// since sleep is a known trigger for an event tap going stale.
+    private func startShortcutHealthCheck() {
+        shortcutHealthTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            self?.healShortcutsIfNeeded()
+        }
+    }
+
+    @objc private nonisolated func healShortcutsIfNeeded() {
+        Task { @MainActor in
+            guard ShortcutService.hasAccessibilityPermission, !ShortcutService.shared.isRegistered else { return }
+            ShortcutService.shared.registerAll()
+        }
     }
 
     /// Quitting mid-recording finishes and saves the recording first, and
