@@ -45,9 +45,7 @@ final class RegionSelectionOverlay {
             window.acceptsMouseMovedEvents = true
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenPrimary]
 
-            let ghost = AppPreferences.lastRegionRect
-                .flatMap { screen.frame.contains($0) ? RegionGeometry.localRect(global: $0, screenFrame: screen.frame) : nil }
-            let overlayView = SelectionView(screen: screen, cursor: crosshair, ghost: ghost) { [weak self] rect in
+            let overlayView = SelectionView(screen: screen, cursor: crosshair) { [weak self] rect in
                 self?.finishSelection(rect: rect, screen: screen)
             } onCancel: { [weak self] in
                 self?.finish(.cancelled)
@@ -55,9 +53,6 @@ final class RegionSelectionOverlay {
                 self?.finish(.window)
             }
 
-            overlayView.onBeginSelection = { [weak self, weak overlayView] in
-                self?.selectionViews.forEach { if $0 !== overlayView { $0.clearSelection() } }
-            }
             window.contentView = overlayView
             window.makeKeyAndOrderFront(nil)
             overlayWindows.append(window)
@@ -174,15 +169,9 @@ private final class SelectionView: NSView {
     private var dragStart: NSPoint?
     private var dragCurrent: NSPoint?
     private var mouseLocation: NSPoint?
-    private var selection: CGRect?
-    private var activeHandle: RegionHandle?
-    private var handleDragOrigin: NSPoint?
-    private var handleDragRect: CGRect?
-    var onBeginSelection: () -> Void = {}
     private var trackingArea: NSTrackingArea?
     private let screen: NSScreen
     private let crosshairCursor: NSCursor
-    private let ghost: CGRect?
     private let onSelect: (CGRect) -> Void
     private let onCancel: () -> Void
     private let onWindow: () -> Void
@@ -190,14 +179,12 @@ private final class SelectionView: NSView {
     init(
         screen: NSScreen,
         cursor: NSCursor,
-        ghost: CGRect?,
         onSelect: @escaping (CGRect) -> Void,
         onCancel: @escaping () -> Void,
         onWindow: @escaping () -> Void
     ) {
         self.screen = screen
         self.crosshairCursor = cursor
-        self.ghost = ghost
         self.onSelect = onSelect
         self.onCancel = onCancel
         self.onWindow = onWindow
@@ -247,30 +234,9 @@ private final class SelectionView: NSView {
 
         if let start = dragStart, let current = dragCurrent {
             drawSelection(start: start, current: current)
-        } else if let selection {
-            drawAdjustableSelection(selection)
-        } else {
-            if let ghost {
-                drawGhost(ghost)
-            }
-            if let mouse = mouseLocation {
-                drawGuideLines(at: mouse)
-            }
+        } else if let mouse = mouseLocation {
+            drawGuideLines(at: mouse)
         }
-    }
-
-    private func drawGhost(_ rect: CGRect) {
-        let hovered = mouseLocation.map(rect.contains) ?? false
-        NSColor.white.withAlphaComponent(hovered ? 0.16 : 0.08).setFill()
-        rect.fill()
-
-        NSColor.white.withAlphaComponent(hovered ? 1 : 0.8).setStroke()
-        let path = NSBezierPath(rect: rect)
-        path.lineWidth = 1
-        path.setLineDash([6, 4], count: 2, phase: 0)
-        path.stroke()
-
-        drawLabel("\(pixelSize(rect))  ·  ↩ / A / click to reuse", below: rect)
     }
 
     private func drawGuideLines(at point: NSPoint) {
@@ -306,28 +272,6 @@ private final class SelectionView: NSView {
         drawLabel(pixelSize(selectionRect), below: selectionRect)
     }
 
-    private func drawAdjustableSelection(_ rect: CGRect) {
-        NSColor.clear.setFill()
-        rect.fill(using: .copy)
-
-        NSColor.white.setStroke()
-        let borderPath = NSBezierPath(rect: rect)
-        borderPath.lineWidth = 1.5
-        borderPath.stroke()
-
-        for handle in RegionHandle.allCases where handle != .move {
-            let p = handle.point(in: rect)
-            let dot = NSBezierPath(ovalIn: CGRect(x: p.x - 4, y: p.y - 4, width: 8, height: 8))
-            NSColor.white.setFill()
-            dot.fill()
-            NSColor.black.withAlphaComponent(0.5).setStroke()
-            dot.lineWidth = 1
-            dot.stroke()
-        }
-
-        drawLabel("\(pixelSize(rect))  ·  drag to adjust  ·  ↩ to capture  ·  esc", below: rect)
-    }
-
     private func pixelSize(_ rect: CGRect) -> String {
         "\(Int(rect.width * screen.backingScaleFactor)) × \(Int(rect.height * screen.backingScaleFactor))"
     }
@@ -352,60 +296,18 @@ private final class SelectionView: NSView {
 
     // MARK: - Mouse Events
 
-    func clearSelection() {
-        selection = nil
-        needsDisplay = true
-    }
-
-    private func updateCursor(at point: NSPoint) {
-        guard let selection, let handle = RegionAdjustment.handle(at: point, in: selection) else {
-            crosshairCursor.set()
-            return
-        }
-        Self.cursor(for: handle, dragging: false).set()
-    }
-
-    private static func cursor(for handle: RegionHandle, dragging: Bool) -> NSCursor {
-        let position: NSCursor.FrameResizePosition
-        switch handle {
-        case .move: return dragging ? .closedHand : .openHand
-        case .topLeft: position = .topLeft
-        case .top: position = .top
-        case .topRight: position = .topRight
-        case .right: position = .right
-        case .bottomRight: position = .bottomRight
-        case .bottom: position = .bottom
-        case .bottomLeft: position = .bottomLeft
-        case .left: position = .left
-        }
-        return .frameResize(position: position, directions: .all)
-    }
-
     override func mouseEntered(with event: NSEvent) {
-        updateCursor(at: convert(event.locationInWindow, from: nil))
+        crosshairCursor.set()
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let loc = convert(event.locationInWindow, from: nil)
-        mouseLocation = loc
-        updateCursor(at: loc)
+        mouseLocation = convert(event.locationInWindow, from: nil)
         needsDisplay = true
     }
 
     override func mouseDown(with event: NSEvent) {
         let loc = convert(event.locationInWindow, from: nil)
         mouseLocation = nil
-        if let selection, let handle = RegionAdjustment.handle(at: loc, in: selection) {
-            if handle == .move, event.clickCount == 2 {
-                onSelect(selection)
-                return
-            }
-            activeHandle = handle
-            handleDragOrigin = loc
-            handleDragRect = selection
-            Self.cursor(for: handle, dragging: true).set()
-            return
-        }
         crosshairCursor.set()
         dragStart = loc
         dragCurrent = loc
@@ -413,38 +315,21 @@ private final class SelectionView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        let loc = convert(event.locationInWindow, from: nil)
-        if let handle = activeHandle, let origin = handleDragOrigin, let base = handleDragRect {
-            let delta = CGSize(width: loc.x - origin.x, height: loc.y - origin.y)
-            selection = RegionAdjustment.apply(handle, delta: delta, to: base, within: bounds)
-        } else {
-            crosshairCursor.set()
-            dragCurrent = loc
-        }
+        crosshairCursor.set()
+        dragCurrent = convert(event.locationInWindow, from: nil)
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
         let end = convert(event.locationInWindow, from: nil)
-        if activeHandle != nil {
-            activeHandle = nil
-            handleDragOrigin = nil
-            handleDragRect = nil
-            updateCursor(at: end)
-            return
-        }
         guard let start = dragStart else { return }
         dragStart = nil
         dragCurrent = nil
         let rect = rectFromPoints(start, end)
 
         if rect.width > 3, rect.height > 3 {
-            onBeginSelection()
-            selection = rect
-            updateCursor(at: end)
-        } else if selection == nil, let ghost, ghost.contains(end) {
-            onSelect(ghost)
-        } else if selection == nil {
+            onSelect(rect)
+        } else {
             onCancel()
         }
         needsDisplay = true
@@ -456,18 +341,9 @@ private final class SelectionView: NSView {
             onCancel()
         case 49:
             onWindow()
-        case 36, 76:
-            if let selection { onSelect(selection) } else { reuseGhost() }
         default:
-            if selection == nil, event.charactersIgnoringModifiers?.lowercased() == "a" {
-                reuseGhost()
-            }
+            break
         }
-    }
-
-    private func reuseGhost() {
-        guard let ghost else { return }
-        onSelect(ghost)
     }
 
     private func rectFromPoints(_ a: NSPoint, _ b: NSPoint) -> CGRect {
